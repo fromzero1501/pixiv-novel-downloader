@@ -5617,7 +5617,7 @@ function renderStray() {
       showAuthor: true,
       selecting: state.bulkMode,
       series: "all",
-      leading: `<button class="stray-promote-button" data-action="promote-stray-work" data-work-id="${work.id}" data-author-id="${work.authorId}" title="把「${escapeHtml(work.authorName || "这位作者")}」转成正式作者">${icon("star", 14)}<span>散篇转正</span></button>`,
+      leading: `<button class="stray-promote-button" data-action="promote-stray-work" data-work-id="${work.id}" data-author-id="${work.authorId}" title="把「${escapeHtml(work.authorName || "这位作者")}」转成正式作者">${icon("star", 14)}<span>散篇作者转正</span></button>`,
       extra: bodySearchSnippet(body, work.id),
     }))
     .join("");
@@ -5647,7 +5647,7 @@ function renderStray() {
         ${sortSelect(state.sort, true)}
       </div>
       ${filterPanel()}
-      ${bodySearchHeader(body, works.length) || '<div class="read-only-note">这里的作品是「下下来的时候，作者还没在库里」自动建档收进来的 —— 作者不占作者库的卡，作品本身和别处一样能用。想让哪位作者正式留下，点封面上的「散篇转正」（或右上角「批量转正」），作品会跟着他一起回到作者库里。</div>'}
+      ${bodySearchHeader(body, works.length) || '<div class="read-only-note">这里的作品是「下下来的时候，作者还没在库里」自动建档收进来的 —— 作者不占作者库的卡，作品本身和别处一样能用。想让哪位作者正式留下，点封面上的「散篇作者转正」（或右上角「批量转正」），作品会跟着他一起回到作者库里。</div>'}
       <div class="works-grid">${cards || bodySearchEmpty(body, works.length) || (body ? "" : empty)}</div>
     </section>`);
 }
