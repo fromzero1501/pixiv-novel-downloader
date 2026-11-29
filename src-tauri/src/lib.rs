@@ -943,7 +943,9 @@ fn migrate_docx_word_counts(conn: &Connection) -> Result<(), String> {
 /// 跨进程也对（进程内的静态标记做不到这点）。
 ///
 /// ⚠️ **以后只要改了 `db()` 里的建表 / ALTER 语句，就把这个数字加 1** —— 否则老库不会补上新列。
-const SCHEMA_VERSION: i64 = 3;
+/// v1.3.66 就栽在这儿：加了 `works.is_ai` 的 ALTER 却没动这个数字，老库的列永远补不上，
+/// 于是每条 SELECT 都带着 `w.is_ai` 去查一张没有这列的表，报 `no such column: w.is_ai`。
+const SCHEMA_VERSION: i64 = 4;
 
 fn db() -> Result<Connection, String> {
     let path = app_data_dir()?.join("library.db");
