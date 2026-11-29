@@ -136,6 +136,9 @@ struct Work {
     series_title: String,
     series_order: i64,
     is_new: bool,
+    /// Pixiv 详情接口的 `aiType`：2 = AI 生成。老库没有这一列，升级后一律 0 ——
+    /// 这篇再同步一次（或被「更新已有作品」那条路撞上）才会补上，不做全库回填。
+    is_ai: bool,
     author_name: String,
     word_count: Option<usize>,
     file_format: Option<String>,
@@ -578,6 +581,9 @@ struct PixivDownloadCandidate {
     is_preview: bool,
     /// Pixiv 简介，同步时顺手带上，落进 works.synopsis。
     synopsis: String,
+    /// 是不是 AI 生成：详情接口的 `aiType == 2`（2026-11-30 实测 id=29076743 为 2）。
+    /// 列表接口不带这个字段，只能到详情这一步才知道，所以并入候选一起下发。
+    is_ai: bool,
     /// 列表接口给的**正文字符数**（`textCount`，v1.2.87）。-1 / 0 = 接口没给。
     /// 落库时直接写成 `works.word_count` —— 字数**只有这一份**，不另开一列（用户 2026-10-13 定的）。
     text_count: i64,
@@ -994,6 +1000,9 @@ fn db() -> Result<Connection, String> {
           series_title TEXT NOT NULL DEFAULT '',
           series_order INTEGER NOT NULL DEFAULT 0,
           is_new INTEGER NOT NULL DEFAULT 0,
+          -- 是不是 AI 生成（Pixiv 详情里的 `aiType == 2`，v1.3.66）。列表接口不带这个字段，
+          -- 只有逐篇抓详情时才知道，所以新同步的作品当场写、老作品等下次同步补。
+          is_ai INTEGER NOT NULL DEFAULT 0,
           synopsis TEXT NOT NULL DEFAULT '',
           synopsis_checked INTEGER NOT NULL DEFAULT 0,
           read_state INTEGER NOT NULL DEFAULT 0,
@@ -1175,6 +1184,10 @@ fn db() -> Result<Connection, String> {
     );
     let _ = conn.execute(
         "ALTER TABLE works ADD COLUMN is_new INTEGER NOT NULL DEFAULT 0",
+        [],
+    );
+    let _ = conn.execute(
+        "ALTER TABLE works ADD COLUMN is_ai INTEGER NOT NULL DEFAULT 0",
         [],
     );
     let _ = conn.execute(
@@ -2234,7 +2247,8 @@ fn read_author(conn: &Connection, id: i64) -> Result<AuthorSummary, String> {
 // 4 preview_path / 5 cover_path / 6 purchased_path / 7 favorite / 8 has_images / 9 tags /
 // 10 pixiv_novel_id / 11 series_id / 12 series_title / 13 series_order / 14 is_new /
 // 15 author_name / 16 image_count / 17 synopsis / 18 read_state / 19 rating / 20 note /
-// 21 synopsis_checked / 22 need_full_state / 23 word_count / 24 need_full_marked_at。
+// 21 synopsis_checked / 22 need_full_state / 23 word_count / 24 need_full_marked_at /
+// 25 is_ai。
 // **新列一律加在末尾** ——
 // 插在中间会让所有列号整体后移，那种错编译器看不出来，只会静默读错列。
 // （浏览历史在那之后再接 viewed_at / view_count，行号见 HISTORY_VIEWED_AT_INDEX）
@@ -2257,6 +2271,7 @@ fn map_work(row: &rusqlite::Row<'_>) -> rusqlite::Result<Work> {
         series_title: row.get(12)?,
         series_order: row.get(13)?,
         is_new: row.get::<_, i64>(14)? == 1,
+        is_ai: row.get::<_, i64>(25)? == 1,
         author_name: row.get(15)?,
         word_count: usize::try_from(stored_word_count).ok(),
         file_format: None,
@@ -2272,12 +2287,12 @@ fn map_work(row: &rusqlite::Row<'_>) -> rusqlite::Result<Work> {
 }
 
 /// 五处 SELECT 共用的作品列清单，避免手写列号时漏改一处。
-const WORK_COLUMNS: &str = "author_id, id, title, release_date, preview_path, cover_path, purchased_path, favorite, has_images, tags, pixiv_novel_id, series_id, series_title, series_order, is_new, '' AS author_name, image_count, synopsis, read_state, rating, note, synopsis_checked, need_full_state, word_count, need_full_marked_at";
-const WORK_COLUMNS_W: &str = "w.author_id, w.id, w.title, w.release_date, w.preview_path, w.cover_path, w.purchased_path, w.favorite, w.has_images, w.tags, w.pixiv_novel_id, w.series_id, w.series_title, w.series_order, w.is_new, a.name AS author_name, w.image_count, w.synopsis, w.read_state, w.rating, w.note, w.synopsis_checked, w.need_full_state, w.word_count, w.need_full_marked_at";
+const WORK_COLUMNS: &str = "author_id, id, title, release_date, preview_path, cover_path, purchased_path, favorite, has_images, tags, pixiv_novel_id, series_id, series_title, series_order, is_new, '' AS author_name, image_count, synopsis, read_state, rating, note, synopsis_checked, need_full_state, word_count, need_full_marked_at, is_ai";
+const WORK_COLUMNS_W: &str = "w.author_id, w.id, w.title, w.release_date, w.preview_path, w.cover_path, w.purchased_path, w.favorite, w.has_images, w.tags, w.pixiv_novel_id, w.series_id, w.series_title, w.series_order, w.is_new, a.name AS author_name, w.image_count, w.synopsis, w.read_state, w.rating, w.note, w.synopsis_checked, w.need_full_state, w.word_count, w.need_full_marked_at, w.is_ai";
 /// 接在 `WORK_COLUMNS` / `WORK_COLUMNS_W` 之后的第一列下标（浏览历史把 `h.viewed_at`
 /// 拼在作品列后面）。抽成常量是因为往列清单里加字段时最容易漏改这里：
 /// 数字写错编译器不会报错，只会静默读错列。
-const HISTORY_VIEWED_AT_INDEX: usize = 25;
+const HISTORY_VIEWED_AT_INDEX: usize = 26;
 
 /// 读一个文本文件并按「BOM → UTF-8 → GBK」的顺序猜编码。
 /// 字数统计和合集 EPUB 都走这儿，免得两处各猜一套、同一份文件读出两种结果。
@@ -10286,6 +10301,9 @@ fn pixiv_sync_impl(
             .map_err(|e| e.to_string())?;
         }
         let published_at = pixiv_published_at(body);
+        // 是不是 AI 生成（v1.3.66）：只有详情接口给 `aiType`，列表接口没有。
+        // 这几条路都握在手里同一个 body，所以复用/更新/新建三处共用这一个值。
+        let detail_is_ai = body.get("aiType").and_then(Value::as_i64).unwrap_or(0) == 2;
         if !is_single_sync && !is_within_date_range(&published_at, start, end) {
             result.skipped_date_count += 1;
             continue;
@@ -10301,8 +10319,8 @@ fn pixiv_sync_impl(
         if let Some(existing_id) = existing_sync_target(&conn, author_id, &novel_id, &title)? {
             // 标题命中「插画 / 图文」时补标记为带图版；未命中则保持原值，不会清掉已有标记
             conn.execute(
-                "UPDATE works SET pixiv_novel_id=CASE WHEN pixiv_novel_id='' THEN ?1 ELSE pixiv_novel_id END, series_id=?2, series_title=?3, series_order=?4, has_images=CASE WHEN ?6=1 THEN 1 ELSE has_images END, synopsis=CASE WHEN ?7='' THEN synopsis ELSE ?7 END WHERE id=?5",
-                params![novel_id, series_id, series_title, series_order, existing_id, (title_indicates_images(&title) || detail_has_embedded_images(body)) as i64, description],
+                "UPDATE works SET pixiv_novel_id=CASE WHEN pixiv_novel_id='' THEN ?1 ELSE pixiv_novel_id END, series_id=?2, series_title=?3, series_order=?4, has_images=CASE WHEN ?6=1 THEN 1 ELSE has_images END, synopsis=CASE WHEN ?7='' THEN synopsis ELSE ?7 END, is_ai=CASE WHEN ?8=1 THEN 1 ELSE is_ai END WHERE id=?5",
+                params![novel_id, series_id, series_title, series_order, existing_id, (title_indicates_images(&title) || detail_has_embedded_images(body)) as i64, description, detail_is_ai],
             )
             .map_err(|e| e.to_string())?;
             result.skipped_existing_count += 1;
@@ -10374,7 +10392,7 @@ fn pixiv_sync_impl(
                     _ => -1,
                 }
             };
-            if conn.execute("INSERT INTO works (author_id, title, release_date, preview_path, cover_path, purchased_path, tags, pixiv_novel_id, series_id, series_title, series_order, has_images, is_new, synopsis, word_count, origin_author_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14, ?15)", params![author_id, title, date, preview_value, cover_value, purchased_value, tags, novel_id, series_id, series_title, series_order, (title_indicates_images(&title) || detail_has_embedded_images(body)) as i64, description, reused_word_count, account_lookup]).is_err() {
+            if conn.execute("INSERT INTO works (author_id, title, release_date, preview_path, cover_path, purchased_path, tags, pixiv_novel_id, series_id, series_title, series_order, has_images, is_new, synopsis, word_count, origin_author_id, is_ai) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 1, ?13, ?14, ?15, ?16)", params![author_id, title, date, preview_value, cover_value, purchased_value, tags, novel_id, series_id, series_title, series_order, (title_indicates_images(&title) || detail_has_embedded_images(body)) as i64, description, reused_word_count, account_lookup, detail_is_ai]).is_err() {
                 result.failed_count += 1;
                 continue;
             }
@@ -10413,6 +10431,7 @@ fn pixiv_sync_impl(
             series_order,
             is_preview,
             synopsis: description,
+            is_ai: detail_is_ai,
             text_count: body.get("textCount").and_then(Value::as_i64).unwrap_or(-1),
         });
     }
@@ -10615,7 +10634,7 @@ fn pixiv_sync_impl(
                 let counted = count_non_whitespace(&text_body) as i64;
                 if counted > 0 { counted } else { -1 }
             };
-            if conn.execute("INSERT INTO works (author_id, title, release_date, preview_path, cover_path, purchased_path, tags, pixiv_novel_id, series_id, series_title, series_order, has_images, image_count, is_new, synopsis, word_count, origin_author_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?14, ?15, ?16)", params![author_id, work.title, work.release_date, preview_value, cover_path.to_string_lossy(), purchased_value, work.tags, work.novel_id, work.series_id, work.series_title, work.series_order, has_images as i64, image_saved as i64, work.synopsis, stored_word_count, account_lookup]).is_err() {
+            if conn.execute("INSERT INTO works (author_id, title, release_date, preview_path, cover_path, purchased_path, tags, pixiv_novel_id, series_id, series_title, series_order, has_images, image_count, is_new, synopsis, word_count, origin_author_id, is_ai) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 1, ?14, ?15, ?16, ?17)", params![author_id, work.title, work.release_date, preview_value, cover_path.to_string_lossy(), purchased_value, work.tags, work.novel_id, work.series_id, work.series_title, work.series_order, has_images as i64, image_saved as i64, work.synopsis, stored_word_count, account_lookup, work.is_ai as i64]).is_err() {
             result.failed_count += 1;
             continue;
         }
@@ -23978,6 +23997,7 @@ mod tests {
                pixiv_novel_id TEXT NOT NULL DEFAULT '', series_id TEXT NOT NULL DEFAULT '',
                series_title TEXT NOT NULL DEFAULT '', series_order INTEGER NOT NULL DEFAULT 0,
                is_new INTEGER NOT NULL DEFAULT 0, synopsis TEXT NOT NULL DEFAULT '',
+               is_ai INTEGER NOT NULL DEFAULT 0,
                synopsis_checked INTEGER NOT NULL DEFAULT 0, read_state INTEGER NOT NULL DEFAULT 0,
                rating INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT '',
                need_full_state INTEGER NOT NULL DEFAULT 0,
@@ -25656,6 +25676,7 @@ mod tests {
             favorite: false,
             has_images: false,
             image_count,
+            is_ai: false,
             tags: String::new(),
             pixiv_novel_id: String::new(),
             series_id: String::new(),
@@ -25696,6 +25717,7 @@ mod tests {
             favorite: false,
             has_images: false,
             image_count: 0,
+            is_ai: false,
             tags: String::new(),
             pixiv_novel_id: String::new(),
             series_id: String::new(),
@@ -26802,6 +26824,7 @@ mod tests {
                favorite INTEGER NOT NULL DEFAULT 0,
                read_state INTEGER NOT NULL DEFAULT 0,
                is_new INTEGER NOT NULL DEFAULT 0,
+               is_ai INTEGER NOT NULL DEFAULT 0,
                rating INTEGER NOT NULL DEFAULT 0,
                note TEXT NOT NULL DEFAULT '',
                tags TEXT NOT NULL DEFAULT '',
@@ -26940,6 +26963,7 @@ mod tests {
                series_title TEXT NOT NULL DEFAULT '',
                series_order INTEGER NOT NULL DEFAULT 0,
                is_new INTEGER NOT NULL DEFAULT 0,
+               is_ai INTEGER NOT NULL DEFAULT 0,
                synopsis TEXT NOT NULL DEFAULT '',
                synopsis_checked INTEGER NOT NULL DEFAULT 0,
                read_state INTEGER NOT NULL DEFAULT 0,

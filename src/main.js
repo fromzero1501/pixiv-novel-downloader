@@ -4109,7 +4109,7 @@ function workCard(work, opts = {}) {
     : "";
   return `
     <article class="work-card ${work.purchasedPath ? "is-purchased" : "is-unpurchased"} ${selecting ? "is-selecting" : ""}" data-work-id="${work.id}" tabindex="0">
-      <div class="work-cover">${workCover(work)}${work.isNew ? '<span class="new-badge">NEW</span>' : ""}
+      <div class="work-cover${work.isAi ? " has-ai" : ""}">${workCover(work)}${work.isAi ? '<span class="ai-badge" title="这篇是 AI 生成的（Pixiv 详情里标了 AI 生成）">AI</span>' : ""}${work.isNew ? '<span class="new-badge">NEW</span>' : ""}
         ${workBadges(work)}
         ${workCharacterNames(work)}
         ${corner}
@@ -7712,7 +7712,7 @@ async function bindEvents() {
         const promoteWork = state.strayWorks.find((item) => item.id === Number(element.dataset.workId));
         const promoteName = promoteWork?.authorName || "这位作者";
         const promoteCount = state.strayWorks.filter((item) => item.authorId === promoteAuthorId).length;
-        confirmAction("散篇转正", `把「${promoteName}」转成正式作者？他名下的 ${promoteCount} 篇作品会一起回到作者库，之后就会出现在作者库里（不是下载）。`, "转正", () => promoteStrayAuthors([promoteAuthorId], `已把「${promoteName}」转正`));
+        confirmAction("散篇作者转正", `把「${promoteName}」转成正式作者？他名下的 ${promoteCount} 篇作品会一起回到作者库，之后就会出现在作者库里（不是下载）。`, "转正", () => promoteStrayAuthors([promoteAuthorId], `已把「${promoteName}」转正`));
       }
       // 「批量转正」（v1.2.34）：进批量操作模式，用同一套勾选 / 框选 / 全选挑要转正的作者，
       // 再点批量条上的「转正 N 位作者」—— 不再是「当前列表全转」。
