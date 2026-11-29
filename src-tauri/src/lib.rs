@@ -686,6 +686,55 @@ const WORD_COUNT_TRIGGER_DDL: &str = "CREATE TRIGGER IF NOT EXISTS works_path_ch
        UPDATE works SET word_count = -1 WHERE id = NEW.id;
      END;";
 
+/// 与触发器里 `strftime('%Y-%m-%dT%H:%M:%fZ','now')` **同一格式**（毫秒 + Z）。
+///
+/// 两边都往 `works.added_at` 这一列写，格式不一致就会按字符串比错先后
+/// （`...+00:00` 与 `...Z` 在第 24 个字符上就分岔了）。
+fn now_added_at() -> String {
+    Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+/// 把一篇作品的「加入时间」刷成现在（v1.3.65，用户 2026-11-29）：
+/// 绑定的正文文件被写入或替换之后调，它在「按加入时间」那一档里就会排到最前面。
+///
+/// 路径**真的变了**的情况由 `WORK_ADDED_AT_TRIGGER_DDL` 兜住；
+/// 这里专门补「同名覆盖」——重新生成 EPUB / 重新生成阅读版写的是同一个路径，
+/// 触发器看到 OLD 与 NEW 一样不会响，但盘上那份内容确实换了一版。
+fn touch_work_added_at(conn: &Connection, work_id: i64) {
+    let _ = conn.execute(
+        "UPDATE works SET added_at=?1 WHERE id=?2",
+        params![now_added_at(), work_id],
+    );
+}
+
+/// 「加入时间」的两条触发器（v1.3.65）。
+///
+/// 为什么用触发器而不是改调用点：写入点太散 —— 光 `UPDATE works SET purchased_path/preview_path`
+/// 就有二十来处（绑完整版、换预览版、自动匹配、分享包导入、阅读版回写…），
+/// 新建作品的 INSERT 也有十来处。集中在这里，以后新写的路径自动被兜住，不会漏。
+///
+/// 两条口径都写在 `WHEN` 里：
+///  1. `AFTER INSERT` 只补空值 —— 调用方显式给了时间就不覆盖。
+///  2. `AFTER UPDATE` 里 `NEW.x <> ''` 不能省：**解绑**（把路径置空）不算「绑上了新东西」，
+///     不该把一篇内容变少的作品顶到最前面。
+///
+/// 触发器体内只写 `added_at`，所以不会再触发自己。
+const WORK_ADDED_AT_TRIGGER_DDL: &str = "CREATE TRIGGER IF NOT EXISTS works_added_at_default
+     AFTER INSERT ON works
+     FOR EACH ROW
+     WHEN NEW.added_at = ''
+     BEGIN
+       UPDATE works SET added_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = NEW.id;
+     END;
+     CREATE TRIGGER IF NOT EXISTS works_binding_change_touches_added_at
+     AFTER UPDATE OF preview_path, purchased_path ON works
+     FOR EACH ROW
+     WHEN (OLD.preview_path <> NEW.preview_path AND NEW.preview_path <> '')
+       OR (OLD.purchased_path <> NEW.purchased_path AND NEW.purchased_path <> '')
+     BEGIN
+       UPDATE works SET added_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = NEW.id;
+     END;";
+
 /// v1.1.0 把「收藏」升级成「收藏夹」：老库里 `works.favorite=1` 的作品全部收进一个
 /// 默认收藏夹，升级后「我的收藏」才不是空的。用 app_settings 的标记位保证只跑一次 ——
 /// **不能**改成「collections 表为空就迁」：用户把夹子删空了，下次启动不该又被塞回来。
@@ -888,7 +937,7 @@ fn migrate_docx_word_counts(conn: &Connection) -> Result<(), String> {
 /// 跨进程也对（进程内的静态标记做不到这点）。
 ///
 /// ⚠️ **以后只要改了 `db()` 里的建表 / ALTER 语句，就把这个数字加 1** —— 否则老库不会补上新列。
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 fn db() -> Result<Connection, String> {
     let path = app_data_dir()?.join("library.db");
@@ -957,6 +1006,10 @@ fn db() -> Result<Connection, String> {
           -- 落库的理由是「列表页不能再读文件」：全库 1350 个 txt、98 MB，一次要 1.4 秒，
           -- 而列表每次改筛选 / 搜索都会重查一遍（v1.2.8）。
           word_count INTEGER NOT NULL DEFAULT -1,
+          -- 「加入时间」（v1.3.65）：此前拿自增 id 冒充（id 倒序＝入库倒序），
+          -- 结果绑了完整版、重新生成了阅读版之后位置一动不动。现在真的有时间列，
+          -- 由两条触发器维护（见 WORK_ADDED_AT_TRIGGER_DDL）。
+          added_at TEXT NOT NULL DEFAULT '',
           UNIQUE(author_id, title, release_date)
         );
         CREATE TABLE IF NOT EXISTS series_catalog (
@@ -1209,6 +1262,19 @@ fn db() -> Result<Connection, String> {
         "ALTER TABLE works ADD COLUMN hidden_dup INTEGER NOT NULL DEFAULT 0",
         [],
     );
+    // 「加入时间」（v1.3.65）：把「按加入时间排」从「看自增 id」换成看这个时间列。
+    // 老库补列之后按 id 回填成递增时间（2000-01-01 起每秒一篇）——
+    // 这样升级的那一刻列表顺序和升级前一模一样，只有之后真被换过文件的作品才会往前挪。
+    // 回填要赶在两条触发器建立**之前**跑：它只写 added_at，不会误触「绑定变化」那条。
+    let _ = conn.execute(
+        "ALTER TABLE works ADD COLUMN added_at TEXT NOT NULL DEFAULT ''",
+        [],
+    );
+    let _ = conn.execute(
+        "UPDATE works SET added_at = strftime('%Y-%m-%dT%H:%M:%fZ','2000-01-01','+' || id || ' seconds') WHERE added_at = ''",
+        [],
+    );
+    let _ = conn.execute_batch(WORK_ADDED_AT_TRIGGER_DDL);
     let _ = conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS works_author_pixiv_novel_id ON works(author_id, pixiv_novel_id) WHERE pixiv_novel_id <> ''", []);
     // 收藏 → 收藏夹（v1.1.0）：老库里 `works.favorite=1` 的作品统一收进一个默认收藏夹，
     // 这样升级后「我的收藏」不会是空的。
@@ -4630,8 +4696,10 @@ fn list_all_works(
         // 配图从多到少（v1.3.16）：直接走 image_count 列
         "images_desc" => " ORDER BY w.image_count DESC, w.release_date DESC, w.id DESC",
         "rating_desc" => " ORDER BY w.rating DESC, w.release_date DESC, w.id DESC",
-        // v1.3.40：加入时间由新到旧。works.id 自增，id 倒序即入库倒序。
-        "added_desc" => " ORDER BY w.id DESC",
+        // v1.3.40：加入时间由新到旧。v1.3.65 起真的按 `added_at` 排 ——
+        // 绑了完整版 / 重新生成了阅读版的作品会排到最前面。
+        // 空时间的行（回填万一没落上）落到后面按 id 兜底，退化成原来的行为。
+        "added_desc" => " ORDER BY CASE WHEN w.added_at = '' THEN 1 ELSE 0 END, w.added_at DESC, w.id DESC",
         _ => " ORDER BY w.release_date DESC, w.id DESC",
     });
     let raw_query = query.trim();
@@ -7719,6 +7787,8 @@ fn spawn_auto_convert_for_work(app: &AppHandle, conn: &Connection, work_id: i64)
             // 图片角标、没有带图版的筛选归属，用户还得自己去点一次「设为带图版」。
             // 只单向补标（原本没图就不动），口径与下载阅读版那边一致。
             mark_has_images_if_illustrated(&conn, work_id, Path::new(&summary.output_path));
+            // v1.3.65：重新生成了 EPUB（同名覆盖也算），这篇的加入时间要跟着走到现在。
+            touch_work_added_at(&conn, work_id);
         }
         let _ = app.emit(
             EPUB_CONVERT_DONE_EVENT,
@@ -8952,6 +9022,8 @@ fn convert_work_to_epub_impl(work_id: i64) -> Result<EpubConvertSummary, String>
     .map_err(|error| error.to_string())?;
     let _ = refresh_reading_image_count(&conn, work_id);
     mark_has_images_if_illustrated(&conn, work_id, Path::new(&summary.output_path));
+    // v1.3.65：手动重新生成了 EPUB（同名覆盖也算），加入时间跟着走到现在。
+    touch_work_added_at(&conn, work_id);
     Ok(summary)
 }
 
@@ -13241,11 +13313,10 @@ fn list_stray_works(
         "images_desc" => " ORDER BY w.image_count DESC, w.release_date DESC, w.id DESC",
         "rating_desc" => " ORDER BY w.rating DESC, w.release_date DESC, w.id DESC",
         // 散篇页的默认排序（v1.2.91，用户要求）：**按添加时间倒序**，后添加的排前面。
-        // 表里没有单独的"入库时间"列，但 `works.id` 是 INTEGER PRIMARY KEY（自增），
-        // 插入顺序 = id 顺序，所以 id 递减就是"最近添加在前"。
+        // v1.3.65 起这条也走 `added_at`（原来拿自增 id 冒充，绑定换了不动位置）。
         // 散篇页是"我贴一篇、它下一篇"的流水账，按投稿时间排会把它和添加顺序搅在一起。
-        "added_desc" => " ORDER BY w.id DESC",
-        _ => " ORDER BY w.id DESC",
+        "added_desc" => " ORDER BY CASE WHEN w.added_at = '' THEN 1 ELSE 0 END, w.added_at DESC, w.id DESC",
+        _ => " ORDER BY CASE WHEN w.added_at = '' THEN 1 ELSE 0 END, w.added_at DESC, w.id DESC",
     });
     let raw_query = query.trim();
     let mut statement = conn.prepare(&sql).map_err(|e| e.to_string())?;
@@ -16730,6 +16801,9 @@ fn bind_work_to_reading(conn: &Connection, work_id: i64, reading_path: &str) -> 
     refresh_reading_image_count(conn, work_id);
     // v1.3.6：换成「纯 txt」的绑定顺手清掉旧阅读版留下的带图标记（角标残留 bug）
     clear_image_flags_for_plain_txt(conn, work_id, Path::new(reading_path));
+    // v1.3.65：重新生成阅读版（同样式同路径覆盖）也算「绑定的东西变了」，
+    // 加入时间跟着走到现在。这是生成阅读版的统一收口，批量与单篇都从这里过。
+    touch_work_added_at(conn, work_id);
     Ok(())
 }
 
@@ -22812,6 +22886,7 @@ mod tests {
         set_work_meta_impl, set_works_rating_impl, set_works_need_full_state_impl,
         remove_works_from_collections_impl, search_match_clause, list_missing_full_impl,
         list_series_impl, refresh_word_counts_impl, WORD_COUNT_TRIGGER_DDL,
+        touch_work_added_at, WORK_ADDED_AT_TRIGGER_DDL,
         anthology_image_slots, clean_filter_view_name, FILTER_VIEW_MAX_NAME,
         document_text, is_epub_text_entry, single_line, strip_element_block,
         search_full_text_over, text_search_document, text_search_matches, text_search_terms,
@@ -26763,6 +26838,71 @@ mod tests {
 
     /// 建一张「列齐全」的 works 表 + authors：专门用来验证 `WORK_COLUMNS` 与 `map_work`
     /// 的列号对齐。列清单少一列时 SELECT 会直接报错，比在真机上静默读错列好得多。
+    /// v1.3.65「加入时间」：三条口径一起钉住 ——
+    /// 新作品自动带时间、绑定换了就往前挪、解绑不挪；同名覆盖走 touch。
+    #[test]
+    fn binding_change_touches_added_at_but_unbinding_does_not() {
+        let conn = Connection::open_in_memory().unwrap();
+        create_full_work_tables(&conn);
+        conn.execute_batch(WORK_ADDED_AT_TRIGGER_DDL).unwrap();
+        conn.execute("INSERT INTO authors (id, name) VALUES (1, '甲')", [])
+            .unwrap();
+        conn.execute("INSERT INTO works (id, author_id, title) VALUES (1, 1, '老')", [])
+            .unwrap();
+        conn.execute("INSERT INTO works (id, author_id, title) VALUES (2, 1, '新')", [])
+            .unwrap();
+        // 新建作品自动带时间（AFTER INSERT 那条触发器）
+        let inserted: String = conn
+            .query_row("SELECT added_at FROM works WHERE id=1", [], |row| row.get(0))
+            .unwrap();
+        assert!(!inserted.is_empty(), "新插入的作品应当自动带上加入时间");
+        // 模拟「升级前就存在的老作品」：两篇都压到 2000 年
+        let early = "2000-01-01T00:00:00.000Z";
+        conn.execute("UPDATE works SET added_at=?1", [early]).unwrap();
+        // 绑完整版 ⇒ 时间刷新
+        conn.execute(
+            "UPDATE works SET purchased_path='D:/书库/a.txt' WHERE id=1",
+            [],
+        )
+        .unwrap();
+        let bound: String = conn
+            .query_row("SELECT added_at FROM works WHERE id=1", [], |row| row.get(0))
+            .unwrap();
+        assert!(bound > early.to_string(), "绑了完整版之后加入时间应当变新：{bound}");
+        // 另一篇没动过，时间保持原样
+        let untouched: String = conn
+            .query_row("SELECT added_at FROM works WHERE id=2", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(untouched, early, "没被换过文件的作品不该动时间");
+        // 解绑（路径置空）不算绑上新东西，时间不刷
+        conn.execute("UPDATE works SET purchased_path='' WHERE id=1", [])
+            .unwrap();
+        let unbound: String = conn
+            .query_row("SELECT added_at FROM works WHERE id=1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(unbound, bound, "解绑不该刷新加入时间");
+        // 同名覆盖：路径没变，触发器不响，靠显式 touch 补上
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        touch_work_added_at(&conn, 1);
+        let retouched: String = conn
+            .query_row("SELECT added_at FROM works WHERE id=1", [], |row| row.get(0))
+            .unwrap();
+        assert!(retouched > unbound, "重新生成同名文件后 touch 应当把时间往前推");
+        // 排序退化：一行空时间时排到最后，其余按时间倒序
+        conn.execute("UPDATE works SET added_at='' WHERE id=2", []).unwrap();
+        let mut statement = conn
+            .prepare(
+                "SELECT id FROM works ORDER BY CASE WHEN added_at = '' THEN 1 ELSE 0 END, added_at DESC, id DESC",
+            )
+            .unwrap();
+        let order: Vec<i64> = statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(order, vec![1, 2], "有时间的一篇在前，空时间的退到后面");
+    }
+
     fn create_full_work_tables(conn: &Connection) {
         conn.execute_batch(
             "CREATE TABLE authors (
@@ -26809,7 +26949,8 @@ mod tests {
                need_full_marked_at TEXT NOT NULL DEFAULT '',
                word_count INTEGER NOT NULL DEFAULT -1,
                origin_author_id INTEGER NOT NULL DEFAULT 0,
-               hidden_dup INTEGER NOT NULL DEFAULT 0
+               hidden_dup INTEGER NOT NULL DEFAULT 0,
+               added_at TEXT NOT NULL DEFAULT ''
              );
              CREATE TABLE IF NOT EXISTS work_watch_later (
                work_id INTEGER PRIMARY KEY REFERENCES works(id) ON DELETE CASCADE,
