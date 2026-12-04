@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "collection-library"
-version = "1.3.67"
+version = "1.3.68"
 dependencies = [
  "calamine",
  "chrono",

@@ -854,6 +854,12 @@ async function invoke(command, args = {}) {
     return { updated: 0, remaining: 0 };
   }
   if (command === "set_work_series") { const work = previewWorks.find((item) => item.id === args.workId); if (work) { work.seriesId = args.seriesId; work.seriesTitle = "雾海档案短篇系列"; work.seriesOrder = args.seriesOrder; } return; }
+  // 「字数重算」（v1.3.68）：设置 → 批量维护的那个按钮。脚本要看提示可预置
+  // `window.__recountWordCounts` 拿指定返回值，否则回一份「全算成功」的假数据。
+  if (command === "recount_all_word_counts") {
+    if (window.__recountWordCounts) return window.__recountWordCounts;
+    return { total: previewWorks.length, updated: previewWorks.length, missing: 0, elapsedMs: 1200 };
+  }
   if (command === "backfill_work_covers") return { fixedCount: 0, failedCount: 0, skippedCount: 0, failedTitles: [] };
   // 收藏夹：真数据在 collection_works 关联表里，mock 里挂在作品对象上（collectionIds）
   // 筛选模板（v1.2.9）：真数据在 filter_views 表里，这里存内存就够预览用
@@ -885,6 +891,23 @@ async function invoke(command, args = {}) {
     const works = args.workIds.map((id) => previewWorks.find((work) => work.id === id)).filter(Boolean);
     const skipped = works.filter((work) => !work.previewPath && !work.purchasedPath).map((work) => work.title);
     return { title: args.title, outputPath: args.path, chapters: works.length - skipped.length, imageCount: 0, sizeBytes: 1024 * 512 * (works.length - skipped.length), skipped };
+  }
+  // 合集阅读（v1.3.68）：预览里不真合成也不真打开，只记一笔好让无头校验看得出来点到了
+  if (command === "open_anthology_epub") {
+    const works = (args.workIds || []).map((id) => previewWorks.find((work) => work.id === id)).filter(Boolean);
+    const skipped = works.filter((work) => !work.previewPath && !work.purchasedPath).map((work) => work.title);
+    window.__previewAnthologyOpened = { title: args.title, workIds: args.workIds || [], chapters: works.length - skipped.length };
+    // 真机落在「<作者目录>/合集/」下，预览照这个形状写，方便无头断言路径口径
+    const owner = works[0]?.authorName || "data";
+    return {
+      title: args.title,
+      outputPath: `C:/Users/preview/${owner}/合集/${args.title}.epub`,
+      chapters: works.length - skipped.length,
+      imageCount: 0,
+      sizeBytes: 1024 * 512 * Math.max(1, works.length - skipped.length),
+      skipped,
+      cached: false,
+    };
   }
   if (command === "list_collections") return previewCollections.map((collection) => {
     const members = previewWorks.filter((work) => (work.collectionIds || []).includes(collection.id));
@@ -6343,7 +6366,7 @@ function renderSeriesView() {
         <div class="topbar-actions">
           <span class="series-progress" title="系列里读过的篇数（已读 + 在读都算）">读过 ${readCount} / ${total}</span>
           ${gaps.length ? `<span class="series-gap" title="按序号算出来缺的篇目：第 ${gaps.join("、")} 篇">${icon("info", 15)}<span>${seriesGapLabel(gaps)}</span></span>` : ""}
-          <button class="icon-text-button" data-action="export-series-epub" data-series-id="${escapeHtml(state.seriesView.id)}" data-series-title="${escapeHtml(state.seriesView.title)}" title="把这个系列里的作品打成一整本 EPUB">${icon("download", 18)}<span>合成一本 EPUB</span></button>
+          <button class="icon-text-button" data-action="read-series-anthology" data-series-id="${escapeHtml(state.seriesView.id)}" data-series-title="${escapeHtml(state.seriesView.title)}" title="把这个系列合成一本 EPUB 直接打开，存进作者的「合集」文件夹、文件名带系列序号（如「${escapeHtml(state.seriesView.title)}(1-10)」）；素材没变就直接打开上次那本">${icon("bookText", 18)}<span>合成为一本并阅读</span></button>
           <button class="icon-text-button bind-drop-zone" id="bundle-drop-zone" data-action="bind-series-bundle" title="有些文件是整个系列合成一本的：从资源管理器把文件拖到这里（或者点一下选文件），再把本系列的作品勾进这个合集 —— 文件会搬进完整版目录、按「系列名(篇范围)」命名">${icon("archive", 18)}<span>拖动绑定合集文件</span></button>
           <button class="primary-button" data-action="series-continue" title="${nextUnread ? `接着打开：${escapeHtml(nextUnread.title)}` : "这个系列都读过了"}" ${nextUnread ? "" : "disabled"}>${icon("arrow", 18)}<span>${readCount ? "继续读" : "从头读"}</span></button>
         </div>
@@ -7602,6 +7625,10 @@ async function bindEvents() {
       if (action === "export-series-epub") {
         await exportAnthology(`series:${element.dataset.seriesId}`, element.dataset.seriesTitle || "系列合集");
       }
+      // 合集阅读（v1.3.68）：合成一本 EPUB 后直接打开，不再走「另存为」
+      if (action === "read-series-anthology") {
+        await readAnthology(`series:${element.dataset.seriesId}`, element.dataset.seriesTitle || "系列合集");
+      }
       if (action === "export-collection-epub") {
         await exportAnthology(`collection:${element.dataset.collectionId}`, element.dataset.collectionName || "收藏夹合集");
       }
@@ -7865,6 +7892,7 @@ async function bindEvents() {
         }
       }
       if (action === "scan-work-files") await scanWorkFiles();
+      if (action === "recount-all-word-counts") await recountAllWordCounts(element);
       // v1.3.45：这两条从「维护与数据」搬到了「批量维护」，跟着那一列走统一动作分发
       if (action === "refresh-reading-image-counts") await refreshReadingImageCounts(element);
       if (action === "rescan-has-images") await rescanHasImages(element);
@@ -9679,6 +9707,43 @@ async function listenAnthologyProgress(handler) {
 }
 
 /**
+ * 这批作品的系列序号范围（v1.3.68 用户规格）：连续写 `1-10`、断开写 `1-3,6-9`。
+ *
+ * 三道门槛，缺一不缀：①整批属于**同一个系列**（收藏夹合集横跨多个系列，缀上就是假系列）；
+ * ②**每篇都排过号**（0 表示没排，混着没排号的缀出来是错数）；③序号列表非空。
+ * 跟后端 `anthology_orders_range` 同一口径，改一处记得改另一处。
+ */
+function anthologyRangeLabel(works) {
+  const list = works || [];
+  if (!list.length) return "";
+  const seriesIds = list.map((work) => String(work.seriesId || "").trim());
+  if (seriesIds.some((id) => !id) || new Set(seriesIds).size !== 1) return "";
+  const orders = list.map((work) => Number(work.seriesOrder) || 0);
+  if (orders.some((order) => order <= 0)) return "";
+  const sorted = [...new Set(orders)].sort((left, right) => left - right);
+  const parts = [];
+  let start = sorted[0];
+  let prev = sorted[0];
+  for (let index = 1; index <= sorted.length; index += 1) {
+    const value = sorted[index];
+    if (value === prev + 1) {
+      prev = value;
+      continue;
+    }
+    parts.push(start === prev ? `${start}` : `${start}-${prev}`);
+    start = value;
+    prev = value;
+  }
+  return parts.join(",");
+}
+
+/** 合集名带系列序号：`某某系列` → `某某系列(1-10)`；没排号就原样返回。 */
+function anthologyTitle(title, works) {
+  const range = anthologyRangeLabel(works);
+  return range ? `${title}(${range})` : String(title);
+}
+
+/**
  * 把一个系列 / 一个收藏夹打成一整本 EPUB。
  *
  * `scopeKey` 形如 `<series|collection>:<id>` —— 作品 id 顺序**由前端定**：
@@ -9702,8 +9767,10 @@ async function exportAnthology(scopeKey, title) {
     toast("这批作品是空的，没什么可打包的", "info");
     return;
   }
+  // 另存为的默认名也带系列序号（跟「合成为一本并阅读」落在作者目录里的那本同一个名字）
+  const fullTitle = anthologyTitle(title, works);
   const path = await askSavePath({
-    defaultPath: `${safeFileName(title)}.epub`,
+    defaultPath: `${safeFileName(fullTitle)}.epub`,
     filters: [{ name: "EPUB 电子书", extensions: ["epub"] }],
   });
   if (!path) return;
@@ -9730,13 +9797,81 @@ async function exportAnthology(scopeKey, title) {
     updateSyncFloater();
   });
   try {
-    const result = await invoke("export_anthology_epub", { path, title, authorName: anthologyAuthor(works), workIds });
+    const result = await invoke("export_anthology_epub", { path, title: fullTitle, authorName: anthologyAuthor(works), workIds });
     unlisten();
     state.syncTask = null;
     render();
     const skipped = result.skipped?.length ? `，跳过 ${result.skipped.length} 篇（没有本地正文）` : "";
     const images = result.imageCount ? `，含配图 ${result.imageCount} 张` : "";
     toast(`已合成《${result.title}》：${result.chapters} 篇${images}，${formatMegabytes(result.sizeBytes)}${skipped}`, result.skipped?.length ? "info" : "success");
+    if (result.skipped?.length) {
+      const names = result.skipped.slice(0, 5).join("、");
+      toast(`跳过的作品：${names}${result.skipped.length > 5 ? "…" : ""}`, "info");
+    }
+  } catch (error) {
+    unlisten();
+    state.syncTask = null;
+    render();
+    toast(String(error), "error");
+  }
+}
+
+/**
+ * 合集阅读（v1.3.68）：把系列 / 收藏夹的作品合成一本 EPUB，合完**直接打开**。
+ *
+ * 和 `exportAnthology` 的区别就一条：不弹「另存为」。产物固定在数据目录的
+ * `anthologies/<合集名>.epub`，后端算一份素材指纹（作品名单 + 每篇正文文件的大小 /
+ * 修改时间），指纹没变就直接开上次那本 —— 否则每点一次都要重打几十兆。
+ *
+ * `scopeKey` 形如 `<series|collection>:<id>`，顺序仍由前端定（系列按序号、收藏夹按收藏时间）。
+ */
+async function readAnthology(scopeKey, title) {
+  const [kind] = String(scopeKey).split(":");
+  const works = kind === "series" ? state.seriesItems : state.collectionWorks;
+  const workIds = works.map((work) => work.id);
+  if (!workIds.length) {
+    toast("这批作品是空的，没什么可打包的", "info");
+    return;
+  }
+  if (state.syncTask) {
+    toast("有任务正在进行，等它结束再打开合集", "info");
+    return;
+  }
+  state.syncTask = {
+    kind: "anthology",
+    label: "正在合成合集 EPUB",
+    title: "正在准备…",
+    current: 0,
+    total: workIds.length,
+    cancelAction: "hide-images-progress",
+    cancelText: "隐藏进度",
+  };
+  render();
+  const unlisten = await listenAnthologyProgress((event) => {
+    const { total = 0, current = 0, title: label = "", done = false } = event.payload || {};
+    if (done || !state.syncTask) return;
+    state.syncTask.total = total;
+    state.syncTask.current = current;
+    state.syncTask.title = label;
+    updateSyncFloater();
+  });
+  try {
+    const result = await invoke("open_anthology_epub", {
+      // 名字先在前端拼好（同系列 + 都排过号才缀「(1-10)」），前端提示与后端文件名才对得上
+      title: anthologyTitle(title, works),
+      authorName: anthologyAuthor(works),
+      workIds,
+    });
+    unlisten();
+    state.syncTask = null;
+    render();
+    const images = result.imageCount ? `，含配图 ${result.imageCount} 张` : "";
+    const skipped = result.skipped?.length ? `，跳过 ${result.skipped.length} 篇（没有本地正文）` : "";
+    if (result.cached) {
+      toast(`《${result.title}》没变化，直接打开上次那本（${result.chapters} 篇${images}，${formatMegabytes(result.sizeBytes)}）`, "info");
+    } else {
+      toast(`已合成《${result.title}》：${result.chapters} 篇${images}，${formatMegabytes(result.sizeBytes)}${skipped}，正在打开`, result.skipped?.length ? "info" : "success");
+    }
     if (result.skipped?.length) {
       const names = result.skipped.slice(0, 5).join("、");
       toast(`跳过的作品：${names}${result.skipped.length > 5 ? "…" : ""}`, "info");
@@ -10095,6 +10230,33 @@ async function listenEpubCompressProgress(handler) {
     return await listen("epub-image-compress-progress", handler);
   } catch {
     return () => {};
+  }
+}
+
+// 「字数重算」（v1.3.68，用户 2026-12-04）：缓存列 word_count 只在「绑定路径变了」
+// 或「软件自己写了文件」时才作废；用户在资源管理器里把同名文件换一版，这两条都看不见，
+// 卡片上就一直是旧数字。这里不看缓存，全库按盘上的文件重读一遍（秒级，手动点）。
+async function recountAllWordCounts(trigger) {
+  if (state.syncTask) {
+    toast("有任务正在进行，请等它结束或先停止它", "info");
+    return;
+  }
+  if (trigger) trigger.disabled = true;
+  try {
+    const result = await invoke("recount_all_word_counts");
+    // 字数变了，卡片和「字数」筛选档都要跟着变
+    await refreshVisibleList();
+    render();
+    const total = Number(result?.total || 0);
+    const updated = Number(result?.updated || 0);
+    const missing = Number(result?.missing || 0);
+    const seconds = Math.max(1, Math.round(Number(result?.elapsedMs || 0) / 1000));
+    const tail = missing ? `，${missing} 篇读不出正文（没绑文件，或绑的文件里没有可读文本）` : "";
+    toast(`重算了 ${total} 篇：${updated} 篇算出字数${tail}，用时 ${seconds} 秒`, "success");
+  } catch (error) {
+    toast(`重算失败：${error}`, "error");
+  } finally {
+    if (trigger) trigger.disabled = false;
   }
 }
 
@@ -11625,6 +11787,7 @@ async function settingsModal() {
       <button type="button" data-action="relocate-lost-files">${icon("sync", 18)}重新定位丢失的文件<span class="settings-action-hint">换盘 / 搬过目录之后用：到您设置过的所有目录里按文件名找同名文件，找到唯一一个就重新绑上（先给预览，再动手）</span></button>
       <button type="button" data-action="clear-skipped-novels">${icon("archive", 18)}清空「太小跳过」记录<span class="settings-action-hint">同步时小于「最小文件大小」的作品会被记下来、下次直接跳过（省请求、也少招限流）。把最小文件大小调小之后点这里，让它们重新参与同步</span></button>
       <button type="button" data-action="clean-preview-versions">${icon("file", 18)}清理多余预览版<span class="settings-action-hint">已经有完整版的作品，预览版就不必留了；先给你看数量再动手</span></button>
+      <button type="button" data-action="recount-all-word-counts">${icon("file", 18)}字数重算<span class="settings-action-hint">不看缓存，把全库每一篇的正文重新读一遍、按当前文件算字数。适合「在资源管理器里把同名文件换了一版」之后对不上数：卡片上的字数只会在「换了绑定路径」或「软件自己写了文件」时自动作废，你手动覆盖的文件它看不见</span></button>
       <button type="button" data-action="refresh-reading-image-counts">${icon("image", 18)}重算阅读版图片数<span class="settings-action-hint">扫描全库里绑定在 EPUB / HTML 上的作品，重新统计作品卡上的图片角标（数的是文件里的插图，不含封面）。绑定普通 txt 的作品不受影响</span></button>
       <button type="button" data-action="rescan-has-images">${icon("image", 18)}重新识别带图标记<span class="settings-action-hint">有些老作品文件里明明有插图，「带图版」却没勾上（老版本转换时没标）。这里逐篇看一遍文件，有插图的补上带图标记。只会往「有图」方向补，不会把标记取消；你以前手动关掉的那些也会被重新勾上</span></button>
       <button type="button" data-action="compress-epub-images">${icon("archive", 18)}Epub插图压缩<span class="settings-action-hint">把作品绑定的 EPUB 里的插图，按「下载与图文 → Epub插图压缩」那一档重新压一遍；原文件直接替换（不留备份），压完不比原来小的图保留原图，同一档压过的书会跳过，随时可以停止</span></button>

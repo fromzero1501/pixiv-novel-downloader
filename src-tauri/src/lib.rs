@@ -706,9 +706,15 @@ fn now_added_at() -> String {
 /// 路径**真的变了**的情况由 `WORK_ADDED_AT_TRIGGER_DDL` 兜住；
 /// 这里专门补「同名覆盖」——重新生成 EPUB / 重新生成阅读版写的是同一个路径，
 /// 触发器看到 OLD 与 NEW 一样不会响，但盘上那份内容确实换了一版。
+///
+/// v1.3.68（用户 2026-12-04）：**同一份「内容换了一版」也要把字数作废**（标回 -1）。
+/// `works.word_count` 只有「路径变了」那条触发器会清（`WORD_COUNT_TRIGGER_DDL`），
+/// 同名覆盖它看不见 —— 于是卡片上一直挂着旧文件的字数（实测：某篇换成 21,077 字
+/// 的版本后仍显示 7,137）。绑完前端会马上调 `refresh_word_counts` 把这批补算掉，
+/// 所以作废之后不会停在 -1 上。
 fn touch_work_added_at(conn: &Connection, work_id: i64) {
     let _ = conn.execute(
-        "UPDATE works SET added_at=?1 WHERE id=?2",
+        "UPDATE works SET added_at=?1, word_count=-1 WHERE id=?2",
         params![now_added_at(), work_id],
     );
 }
@@ -18924,6 +18930,349 @@ fn export_anthology_epub_impl(
     })
 }
 
+/* ===================== 合成为一本并阅读（v1.3.68） ===================== */
+
+/// 合集默认落在**作者目录下的「合集」子文件夹**里（v1.3.68 用户规格）：
+/// 一本一个文件，跟这位作者的作品正文摆在一起，翻目录就找得到。
+///
+/// 整批作品不是同一个作者（比如收藏夹混着几位）、或者作者还没分到目录，
+/// 就退回数据目录的 `anthologies/` —— 那儿永远是可写的。
+fn anthology_target_dir(work_ids: &[i64]) -> Result<PathBuf, String> {
+    let conn = db()?;
+    let mut author_id: Option<i64> = None;
+    let mut mixed = false;
+    for work_id in work_ids {
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT author_id FROM works WHERE id=?1",
+                [work_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        match (found, author_id) {
+            (Some(id), None) => author_id = Some(id),
+            (Some(id), Some(seen)) if id != seen => mixed = true,
+            _ => {}
+        }
+    }
+    if !mixed {
+        if let Some(id) = author_id {
+            let dirs: Option<(String, String)> = conn
+                .query_row(
+                    "SELECT purchased_dir, preview_dir FROM authors WHERE id=?1",
+                    [id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| e.to_string())?;
+            if let Some((purchased, preview)) = dirs {
+                // 完整版目录优先：合集更像"整本买下来的"，放这儿最顺手
+                for value in [purchased, preview] {
+                    let trimmed = value.trim();
+                    // 只往**还活着**的作者目录里写：用户删掉目录通常是要挪窝，别给他造回来
+                    if trimmed.is_empty() || !Path::new(trimmed).is_dir() {
+                        continue;
+                    }
+                    let target = Path::new(trimmed).join("合集");
+                    fs::create_dir_all(&target)
+                        .map_err(|e| format!("无法创建合集文件夹：{e}"))?;
+                    return Ok(target);
+                }
+            }
+        }
+    }
+    let fallback = app_data_dir()?.join("anthologies");
+    fs::create_dir_all(&fallback).map_err(|e| format!("无法创建合集目录：{e}"))?;
+    Ok(fallback)
+}
+
+/// 指纹文件（`<合集名>.sources.json`）不往用户目录里塞，统一放数据目录。
+fn anthology_stamp_dir() -> Result<PathBuf, String> {
+    let dir = app_data_dir()?.join("anthologies");
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建合集目录：{e}"))?;
+    Ok(dir)
+}
+
+/// 合集文件名：去掉 Windows 不认的字符再截断 —— 系列名可能很长，
+/// 整条路径还得给数据目录留余量（资源管理器 260 字符那条线）。
+fn anthology_file_stem(title: &str) -> String {
+    let cleaned: String = title
+        .chars()
+        .map(|ch| if "\\/:*?\"<>|".contains(ch) { '_' } else { ch })
+        .collect();
+    let stem: String = cleaned.trim().trim_matches('.').trim().chars().take(80).collect();
+    if stem.is_empty() {
+        "合集".to_string()
+    } else {
+        stem
+    }
+}
+
+/// 这批作品的系列序号范围（v1.3.68 用户规格：合集名后面缀上「1-10」这种）。
+///
+/// 三道门槛，缺一不缀：
+/// ①**整批属于同一个系列**（收藏夹合集横跨多个系列，缀上就是假系列）；
+/// ②**每篇都排过号**（序号 0 表示没排，混着没排号的缀出来是错数）；
+/// ③序号列表本身有内容。
+/// 范围写法复用 `compress_series_orders`：连续 `1-10`、断开 `1-3,6-9`。
+fn anthology_orders_range(work_ids: &[i64]) -> Result<Option<String>, String> {
+    if work_ids.is_empty() {
+        return Ok(None);
+    }
+    let conn = db()?;
+    let mut orders: Vec<i64> = Vec::new();
+    let mut series_id = String::new();
+    for work_id in work_ids {
+        let row: Option<(String, i64)> = conn
+            .query_row(
+                "SELECT series_id, series_order FROM works WHERE id=?1",
+                [work_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((found_series, order)) = row else {
+            return Ok(None);
+        };
+        let found_series = found_series.trim().to_string();
+        if found_series.is_empty() {
+            return Ok(None);
+        }
+        if series_id.is_empty() {
+            series_id = found_series;
+        } else if series_id != found_series {
+            return Ok(None);
+        }
+        orders.push(order);
+    }
+    Ok(anthology_range_from_orders(&orders))
+}
+
+/// 从序号列表算合集名的范围后缀（纯函数，方便单测）：有任何一个没排号（≤ 0）
+/// 就返回 `None`，宁可不缀。范围写法仍是 `compress_series_orders` 那套。
+fn anthology_range_from_orders(orders: &[i64]) -> Option<String> {
+    if orders.is_empty() || orders.iter().any(|order| *order <= 0) {
+        return None;
+    }
+    let mut sorted: Vec<i64> = orders.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    Some(compress_series_orders(&sorted))
+}
+
+/// 标题是不是**已经带范围后缀**了（`系列名(1-10)` / `系列名(1-3,6-9)`）。
+///
+/// 前端拼过一道、后端兜底再拼一道，得防叠成「系列名(1-10)(1-10)」。
+/// 判定只看结尾那个括号里是不是纯数字+逗号+短横线。
+fn title_ends_with_orders_range(title: &str) -> bool {
+    let trimmed = title.trim_end();
+    let Some(open) = trimmed.rfind('(') else {
+        return false;
+    };
+    if !trimmed.ends_with(')') || open + 1 >= trimmed.len() - 1 {
+        return false;
+    }
+    let inner = &trimmed[open + 1..trimmed.len() - 1];
+    inner
+        .chars()
+        .all(|ch| ch.is_ascii_digit() || ch == ',' || ch == '-')
+        && inner.chars().any(|ch| ch.is_ascii_digit())
+}
+
+/// 合集缓存的指纹。写进 `<合集名>.sources.json`，下次点「合集阅读」先比这个：
+/// 作品名单一样、每篇真正被读的那个文件（路径 / 大小 / 修改时间）也没变 ⇒ 直接开上次那本。
+#[derive(Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AnthologyCacheStamp {
+    work_ids: Vec<i64>,
+    sources: Vec<String>,
+    /// 上次写到哪儿了 —— 合集从数据目录挪到作者目录（或反过来）时靠它判失效
+    #[serde(default)]
+    output_path: String,
+    /// 上次合成出来的账目，命中缓存时原样报回去（不然只能报 0 篇，看着像没打包）
+    #[serde(default)]
+    chapters: usize,
+    #[serde(default)]
+    image_count: usize,
+    #[serde(default)]
+    skipped: Vec<String>,
+}
+
+fn anthology_sources_stamp(work_ids: &[i64]) -> Result<Vec<String>, String> {
+    let conn = db()?;
+    let mut stamp = Vec::with_capacity(work_ids.len());
+    for work_id in work_ids {
+        let row = conn
+            .query_row(
+                "SELECT purchased_path, preview_path FROM works WHERE id=?1",
+                [work_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        let Some((purchased, preview)) = row else {
+            stamp.push(format!("missing|{work_id}"));
+            continue;
+        };
+        let bound = if purchased.trim().is_empty() {
+            PathBuf::from(preview)
+        } else {
+            PathBuf::from(purchased)
+        };
+        // 指纹要落在**真正被读的那个文件**上：绑的是 epub 时合集读的是同目录那份 txt，
+        // 拿 epub 的修改时间去比就永远对不上（或者反过来该重建时又没重建）
+        let text_path = anthology_text_file(&bound);
+        let path = text_path.clone().unwrap_or_else(|| bound.clone());
+        let meta = fs::metadata(&path).ok();
+        let entry = match meta {
+            Some(meta) => {
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|span| span.as_millis())
+                    .unwrap_or(0);
+                format!("{}|{}|{}", path.to_string_lossy(), meta.len(), modified)
+            }
+            None => format!("absent|{}", path.to_string_lossy()),
+        };
+        stamp.push(entry);
+    }
+    Ok(stamp)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AnthologyReadingResult {
+    title: String,
+    output_path: String,
+    chapters: usize,
+    image_count: usize,
+    size_bytes: u64,
+    skipped: Vec<String>,
+    /// 素材没变、直接拿上次那本打开的
+    cached: bool,
+}
+
+/// 合成为一本并阅读：把这个系列 / 收藏夹的作品合成一本 EPUB，**然后直接打开**。
+///
+/// 和 `export_anthology_epub` 的区别只有两点：①不弹保存框，产物落在作者目录下的
+/// `合集/<合集名>.epub`（见 `anthology_target_dir`）；②合完交给系统默认阅读器打开。
+/// `refresh = true` 强制重合成（素材没变也重打一遍）。
+#[tauri::command]
+async fn open_anthology_epub(
+    app: AppHandle,
+    title: String,
+    author_name: String,
+    work_ids: Vec<i64>,
+    refresh: Option<bool>,
+) -> Result<AnthologyReadingResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        open_anthology_epub_impl(
+            &app,
+            &title,
+            &author_name,
+            &work_ids,
+            refresh.unwrap_or(false),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn open_anthology_epub_impl(
+    app: &AppHandle,
+    title: &str,
+    author_name: &str,
+    work_ids: &[i64],
+    refresh: bool,
+) -> Result<AnthologyReadingResult, String> {
+    if work_ids.is_empty() {
+        return Err("这批作品是空的，没什么可打包的".into());
+    }
+    // 合集名带系列序号（v1.3.68 用户规格：「系列名(1-10)」）—— 文件名和 EPUB 书名一起带，
+    // 打开阅读器看到的就是「某某系列(1-10)」，不会跟别的批次混。
+    // 前端已经拼过一道，这里只在它没拼时兜底，别叠成两层括号。
+    let labeled = if title_ends_with_orders_range(title) {
+        title.to_string()
+    } else {
+        match anthology_orders_range(work_ids)? {
+            Some(range) => format!("{title}({range})"),
+            None => title.to_string(),
+        }
+    };
+    let stem = anthology_file_stem(&labeled);
+    let dir = anthology_target_dir(work_ids)?;
+    let target = dir.join(format!("{stem}.epub"));
+    let target_text = target.to_string_lossy().to_string();
+    // 指纹文件按**目标路径**取哈希：不同作者下可能各有一本同名系列合集，别互相顶掉
+    let stamp_path = anthology_stamp_dir()?.join(format!(
+        "anthology-{:08x}.sources.json",
+        zip_crc32(target_text.as_bytes())
+    ));
+    let stamp = anthology_sources_stamp(work_ids)?;
+    let previous: Option<AnthologyCacheStamp> = fs::read_to_string(&stamp_path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok());
+    let reusable = !refresh
+        && target.is_file()
+        && previous.as_ref().is_some_and(|cache| {
+            cache.work_ids == work_ids
+                && cache.sources == stamp
+                && cache.output_path == target_text
+        });
+    if reusable {
+        let size = fs::metadata(&target).map(|meta| meta.len()).unwrap_or(0);
+        open_anthology_file(&target)?;
+        let cache = previous.unwrap_or_default();
+        return Ok(AnthologyReadingResult {
+            title: stem,
+            output_path: target_text,
+            chapters: cache.chapters,
+            image_count: cache.image_count,
+            size_bytes: size,
+            skipped: cache.skipped,
+            cached: true,
+        });
+    }
+    let built = export_anthology_epub_impl(app, &target_text, &labeled, author_name, work_ids)?;
+    let cache = AnthologyCacheStamp {
+        work_ids: work_ids.to_vec(),
+        sources: stamp,
+        output_path: target_text.clone(),
+        chapters: built.chapters,
+        image_count: built.image_count,
+        skipped: built.skipped.clone(),
+    };
+    // 指纹写不下去只是下次白合一遍，不该让「已经合成好了」变成报错
+    if let Ok(text) = serde_json::to_string(&cache) {
+        let _ = fs::write(&stamp_path, text);
+    }
+    open_anthology_file(&target)?;
+    Ok(AnthologyReadingResult {
+        title: stem,
+        output_path: target_text,
+        chapters: built.chapters,
+        image_count: built.image_count,
+        size_bytes: built.size_bytes,
+        skipped: built.skipped,
+        cached: false,
+    })
+}
+
+/// 交给系统默认阅读器。EPUB 不一定有默认程序，那种情况得把路径说清楚，
+/// 不然用户只看到一句「无法打开」。
+fn open_anthology_file(path: &Path) -> Result<(), String> {
+    match open::that(path) {
+        Ok(()) => Ok(()),
+        Err(_) => Err(format!(
+            "合集已经合成好了，但系统里没有默认打开 EPUB 的程序，请手动打开：{}",
+            path.display()
+        )),
+    }
+}
+
 /// 导出作品清单。
 /// - `scope` = `all`（整库） / `collection`（某个收藏夹，配 `scope_id`） / `ids`（指定作品，按传入顺序）
 /// - `format` = `csv` 或 `markdown`
@@ -22291,23 +22640,41 @@ fn refresh_word_counts(limit: usize, work_id: Option<i64>) -> Result<WordCountPr
 /// `work_id` 传了 `Some(id)` 就只算这一篇 —— 详情里「绑定完整版 / 换版本 / 重新下载」
 /// 之后，路径一变 SQL 触发器就把 `word_count` 标回 -1，这里当场补算，让字数立刻出现，
 /// 不用等下次启动那轮全库补算。传 `None` 就是原来的「扫一批未算的」。
+///
+/// v1.3.68（用户 2026-12-04）：指定了 `work_id` 时**不看 -1 门禁**，无条件按盘上文件
+/// 重算这一篇。原来它和批量那条一样带着 `word_count < 0`，于是「已经是正数的旧值」
+/// 永远改不动 —— 用户在资源管理器里换完文件再点重算，还是旧数字。
 fn refresh_word_counts_impl(
     conn: &Connection,
     limit: usize,
     work_id: Option<i64>,
 ) -> Result<WordCountProgress, String> {
     let rows: Vec<(i64, String, String)> = {
-        let mut statement = conn
-            .prepare("SELECT id, preview_path, purchased_path FROM works WHERE word_count < 0 AND (?2 IS NULL OR id = ?2) LIMIT ?1")
-            .map_err(|e| e.to_string())?;
-        let mapped = statement
-            .query_map(params![limit as i64, work_id], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-            .map_err(|e| e.to_string())?;
-        mapped
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?
+        // 两条 SQL 分开写而不是拼 WHERE：带 work_id 时不带 LIMIT、也不带 -1 门禁，
+        // 参数个数不一样（一个 ?1 一个 ?1），拼字符串容易在参数对位上网到人。
+        if let Some(id) = work_id {
+            let mut statement = conn
+                .prepare("SELECT id, preview_path, purchased_path FROM works WHERE id = ?1 LIMIT 1")
+                .map_err(|e| e.to_string())?;
+            let mapped = statement
+                .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .map_err(|e| e.to_string())?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        } else {
+            let mut statement = conn
+                .prepare("SELECT id, preview_path, purchased_path FROM works WHERE word_count < 0 LIMIT ?1")
+                .map_err(|e| e.to_string())?;
+            let mapped = statement
+                .query_map(params![limit as i64], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .map_err(|e| e.to_string())?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| e.to_string())?
+        }
     };
     let mut updated = 0;
     // 同一个文件只读一次（v1.2.82）：合集里好几篇共用一个文件，逐条算等于把同一个
@@ -22342,6 +22709,95 @@ fn refresh_word_counts_impl(
         })
         .map_err(|e| e.to_string())?;
     Ok(WordCountProgress { updated, remaining })
+}
+
+// ============ 字数重算（v1.3.68，用户 2026-12-04） ============
+
+/// 全库重算一遍正文，结果只报个数（前端拿去做提示）。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WordCountRecount {
+    total: i64,
+    updated: i64,
+    missing: i64,
+    elapsed_ms: u64,
+}
+
+/// 设置 → 批量维护 → 【字数重算】：不看缓存，全库按盘上的文件重读一遍。
+///
+/// **为什么需要这个按钮**：`word_count` 是缓存列，只有两条路会把它作废 ——
+/// 路径变了（`WORD_COUNT_TRIGGER_DDL`）、软件自己写了文件（`touch_work_added_at`）。
+/// 用户在资源管理器里把同名文件换一版、或者从别的机器拷一份覆盖过来，两条都看不见，
+/// 卡片上就永远挂着旧字数，而且不会自愈（实测某篇换成 21,077 字的版本后仍是 7,137）。
+///
+/// 和启动/绑定后那轮「补算」的分工：那轮只算 `word_count < 0` 的（没算过的），便宜；
+/// 这一轮是**全库**重读正文（1350 篇、98 MB，秒级），所以只挂在手动按钮上，
+/// 不在启动时自动跑（用户 2026-12-04 明确要求）。
+fn recount_all_word_counts_impl() -> Result<WordCountRecount, String> {
+    let conn = db()?;
+    let started = std::time::Instant::now();
+    let rows: Vec<(i64, String, String)> = {
+        let mut statement = conn
+            .prepare("SELECT id, preview_path, purchased_path FROM works ORDER BY id")
+            .map_err(|e| e.to_string())?;
+        let mapped = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|e| e.to_string())?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+    };
+    let total = rows.len() as i64;
+    let mut updated = 0i64;
+    let mut missing = 0i64;
+    // 同一个文件只读一次（口径同 `refresh_word_counts_impl`）：合集里好几篇共用一个文件。
+    let mut cache: HashMap<String, i64> = HashMap::new();
+    for (id, preview_path, purchased_path) in rows {
+        // 和 `populate_work_display_info` 同一套取路径的规矩：完整版优先，没有就看预览版
+        let path = if purchased_path.trim().is_empty() {
+            preview_path
+        } else {
+            purchased_path
+        };
+        if path.trim().is_empty() {
+            // 没绑文件：保持原值（多半是 -1 待补），别拿 0 把「还没算」糊成「算不出来」
+            missing += 1;
+            continue;
+        }
+        let count = match cache.get(&path) {
+            Some(value) => *value,
+            None => {
+                let value = text_word_count(&path).unwrap_or(0) as i64;
+                cache.insert(path, value);
+                value
+            }
+        };
+        if count == 0 {
+            // 读不出来（绑的是 epub 之外的二进制、目录里没 txt、文件没了）
+            missing += 1;
+        } else {
+            updated += 1;
+        }
+        conn.execute(
+            "UPDATE works SET word_count=?1 WHERE id=?2",
+            params![count, id],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(WordCountRecount {
+        total,
+        updated,
+        missing,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+/// 手动触发的全库字数重算。读盘 + 写库都在阻塞线程里跑，别占着界面。
+#[tauri::command]
+async fn recount_all_word_counts() -> Result<WordCountRecount, String> {
+    tauri::async_runtime::spawn_blocking(recount_all_word_counts_impl)
+        .await
+        .map_err(|error| error.to_string())?
 }
 
 // ============ 「待补完整版」工作台（v1.2.7） ============
@@ -22741,6 +23197,7 @@ pub fn run() {
             clear_missing_bindings,
             export_work_list,
             export_anthology_epub,
+            open_anthology_epub,
             open_work,
             open_work_directory,
             open_local_path,
@@ -22818,6 +23275,7 @@ pub fn run() {
             // v1.2.7：待补完整版工作台 / 批量补充 / 自动备份
             // v1.2.8：字数后台补算
             refresh_word_counts,
+            recount_all_word_counts,
             list_missing_full,
             set_works_need_full_state,
             remove_works_from_collections,
@@ -22845,6 +23303,7 @@ mod tests {
         collect_files_recursively,
         compress_cover,
         compress_series_orders,
+        anthology_range_from_orders, title_ends_with_orders_range,
         direct_target_path, distribute_file, epub_target_path, existing_sync_target, file_name,
         follow_cover_path, preview_is_redundant, recycle_to_bin,
         has_invalid_date_range, insert_local_work,
@@ -24851,6 +25310,31 @@ mod tests {
         assert_eq!(compress_series_orders(&[1, 3, 5]), "1,3,5");
         assert_eq!(compress_series_orders(&[7]), "7");
         assert_eq!(compress_series_orders(&[2, 3, 4, 10]), "2-4,10");
+    }
+
+    #[test]
+    fn anthology_range_needs_every_work_numbered() {
+        // 用户 2026-12-04 的规格：合集名缀「1-10」这种范围
+        assert_eq!(anthology_range_from_orders(&[3, 1, 2]), Some("1-3".to_string()));
+        assert_eq!(anthology_range_from_orders(&[1, 2, 10]), Some("1-2,10".to_string()));
+        assert_eq!(anthology_range_from_orders(&[5, 5]), Some("5".to_string()));
+        // 有一篇没排号（0 / 负数）就不缀 —— 标出来的范围会跟实际篇数对不上
+        assert_eq!(anthology_range_from_orders(&[1, 2, 0]), None);
+        assert_eq!(anthology_range_from_orders(&[-1]), None);
+        assert_eq!(anthology_range_from_orders(&[]), None);
+    }
+
+    #[test]
+    fn anthology_title_is_not_double_labelled() {
+        // 前端拼过一道，后端只兜底，不叠成「系列名(1-10)(1-10)」
+        assert!(title_ends_with_orders_range("某某系列(1-10)"));
+        assert!(title_ends_with_orders_range("某某系列(1-3,6-9)"));
+        assert!(title_ends_with_orders_range("某某系列 (7) "));
+        // 正常的括号不该被当成范围后缀
+        assert!(!title_ends_with_orders_range("某某系列"));
+        assert!(!title_ends_with_orders_range("某某系列(上)"));
+        assert!(!title_ends_with_orders_range("某某系列(1-10) 番外"));
+        assert!(!title_ends_with_orders_range("某某系列()"));
     }
 
     #[test]
@@ -26908,11 +27392,18 @@ mod tests {
         assert_eq!(unbound, bound, "解绑不该刷新加入时间");
         // 同名覆盖：路径没变，触发器不响，靠显式 touch 补上
         std::thread::sleep(std::time::Duration::from_millis(5));
+        // v1.3.68：touch 同时要把字数缓存作废，否则同名覆盖后卡片一直挂着旧字数
+        conn.execute("UPDATE works SET word_count=7137 WHERE id=1", [])
+            .unwrap();
         touch_work_added_at(&conn, 1);
         let retouched: String = conn
             .query_row("SELECT added_at FROM works WHERE id=1", [], |row| row.get(0))
             .unwrap();
         assert!(retouched > unbound, "重新生成同名文件后 touch 应当把时间往前推");
+        let reset_count: i64 = conn
+            .query_row("SELECT word_count FROM works WHERE id=1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(reset_count, -1, "同名覆盖后字数缓存应当作废，等后台重算");
         // 排序退化：一行空时间时排到最后，其余按时间倒序
         conn.execute("UPDATE works SET added_at='' WHERE id=2", []).unwrap();
         let mut statement = conn
@@ -26926,6 +27417,33 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         assert_eq!(order, vec![1, 2], "有时间的一篇在前，空时间的退到后面");
+    }
+
+    /// v1.3.68（用户 2026-12-04）：指定 work_id 时必须**无条件**重算。
+    /// 改之前这条 SQL 也带着 `word_count < 0`，于是「换过文件、但缓存里还是正数」
+    /// 的作品永远轮不到 —— 用户在资源管理器里换完文件再点重算也还是旧数字。
+    #[test]
+    fn single_work_recount_ignores_the_cached_value() {
+        let root = std::env::temp_dir().join(format!("word-recount-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let txt = root.join("正文.txt");
+        fs::write(&txt, "一二 三".as_bytes()).unwrap(); // 3 个非空白字符
+        let conn = Connection::open_in_memory().unwrap();
+        create_full_work_tables(&conn);
+        conn.execute("INSERT INTO authors (id, name) VALUES (1, '甲')", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO works (id, author_id, title, purchased_path, word_count) VALUES (1, 1, '篇', ?1, 999)",
+            [txt.to_string_lossy().to_string()],
+        )
+        .unwrap();
+        let progress = refresh_word_counts_impl(&conn, 1, Some(1)).unwrap();
+        assert_eq!(progress.updated, 1, "指定了 work_id 就该无条件重算");
+        let count: i64 = conn
+            .query_row("SELECT word_count FROM works WHERE id=1", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 3, "应当按盘上文件重算，而不是留着缓存里的 999");
+        fs::remove_dir_all(&root).ok();
     }
 
     fn create_full_work_tables(conn: &Connection) {
@@ -28342,8 +28860,11 @@ mod tests {
         assert_eq!(stored(2), 3);
         assert_eq!(stored(1), -1, "没点到的那篇不该被算");
 
-        // 已经是算过的了，再点一次不该有动作
-        assert_eq!(refresh_word_counts_impl(&conn, 10, Some(2)).unwrap().updated, 0);
+        // v1.3.68 起：带 work_id 走的是「无条件重算」，不再受 -1 门控——设置里的
+        // 「字数重算」和绑定文件后的自动补算都压在这条路上，算过的也必须能再算一遍。
+        let again = refresh_word_counts_impl(&conn, 10, Some(2)).unwrap();
+        assert_eq!(again.updated, 1, "指定某一篇时要重算，不再看它是不是已经算过");
+        assert_eq!(stored(2), 3);
 
         fs::remove_dir_all(&root).unwrap();
     }
