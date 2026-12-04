@@ -1236,8 +1236,10 @@ async function invoke(command, args = {}) {
           matchedCharacters: byCharacter ? ["希儿", "布洛妮娅"] : [],
           candidates: [
             // 按角色匹配时后端不会给「推荐」（recommended 恒为 false），这里跟着一样，免得预览里看到假的默认勾选
-            { authorId: 1, authorName: "雾海档案", workId: 1, workTitle: "（插画附+改编图文）～希儿&布洛妮娅", similarity: 74, recommended: !byCharacter, conflict: false, matchedCharacters: byCharacter ? ["希儿", "布洛妮娅"] : [] },
-            { authorId: 2, authorName: "Mori", workId: 2, workTitle: "夏日短篇集", similarity: 38, recommended: false, conflict: true, matchedCharacters: [] },
+            { authorId: 1, authorName: "雾海档案", workId: 1, workTitle: "（插画附+改编图文）～希儿&布洛妮娅", similarity: 74, recommended: !byCharacter, conflict: false, matchedCharacters: byCharacter ? ["希儿", "布洛妮娅"] : [], hasFullBound: false },
+            // v1.3.69：已经绑过完整版的候选 —— 后端不会给它 recommended，前端也绝不预勾，
+            // 这里保留 hasFullBound:true 用来验「已有完整版」标记确实画出来了
+            { authorId: 2, authorName: "Mori", workId: 2, workTitle: "夏日短篇集", similarity: 38, recommended: false, conflict: true, matchedCharacters: [], hasFullBound: true },
           ],
         },
       ],
@@ -10504,9 +10506,11 @@ function showManualGroupSelections(selections, unknownGroups = [], mode = "title
     const conflictCount = selection.candidates.filter((candidate) => candidate.conflict).length;
     const options = selection.candidates.map((candidate) => {
       // 只有「指定作者自动匹配」那条路（preselect=true）、且只有一个达标候选时才默认勾选；
-      // 全库自动匹配一律不预勾 —— 相似度只是个参考，勾错一下文件就挪到别的作品里了
-      const checked = preselect && recommendedCount === 1 && candidate.recommended ? "checked" : "";
+      // 全库自动匹配一律不预勾 —— 相似度只是个参考，勾错一下文件就挪到别的作品里了。
+      // v1.3.69：已经绑好完整版的**永不预勾**（勾了就是把原绑定换掉，必须用户亲手点）。
+      const checked = preselect && recommendedCount === 1 && candidate.recommended && !candidate.hasFullBound ? "checked" : "";
       const conflictTag = candidate.conflict ? '<span class="group-conflict">已有同名文件</span>' : "";
+      const boundTag = candidate.hasFullBound ? '<span class="group-bound" title="这篇已经有完整版了，勾选会把原来的绑定换掉">已有完整版</span>' : "";
       const charTags = characterTagsHtml(candidate.matchedCharacters);
       const score = byCharacter && charTags
         ? ""
@@ -10514,7 +10518,7 @@ function showManualGroupSelections(selections, unknownGroups = [], mode = "title
       return `<label class="group-option">
         <input type="checkbox" data-work-id="${candidate.workId}" ${checked}>
         <span class="group-option-text"><strong>${escapeHtml(candidate.authorName)}</strong><em>${escapeHtml(candidate.workTitle)}</em></span>
-        ${charTags}${conflictTag}${score}
+        ${charTags}${boundTag}${conflictTag}${score}
       </label>`;
     }).join("");
     const hint = byCharacter
@@ -10539,7 +10543,7 @@ function showManualGroupSelections(selections, unknownGroups = [], mode = "title
   const empty = selections.length ? "" : `<p class="match-note">没有需要分组的文件。</p>`;
 
   showModal(modal("选择要分组到的作品", 
-    `<p class="match-note">勾选 1 个作品＝移动文件；勾选多个作品＝复制多份，每个作品都会各自拿到一份，文件名按各自作品标题命名。${preselect ? "" : "这里默认不勾选任何作品，相似度达标也只做个标记，请自己确认。"}<br>${byCharacter ? "按角色匹配：只要角色名对得上就会列为候选（忽略标题相似度），所以请逐个确认。" : `<span class="group-tag">推荐</span> 表示该候选相似度已达到关联阈值；`}<span class="group-conflict">已有同名文件</span> 表示该作品的完整版目录里已存在同名文件；文件名前的灰色文字是它所在的子文件夹。</p>
+    `<p class="match-note">勾选 1 个作品＝移动文件；勾选多个作品＝复制多份，每个作品都会各自拿到一份，文件名按各自作品标题命名。${preselect ? "" : "这里默认不勾选任何作品，相似度达标也只做个标记，请自己确认。"}<br>${byCharacter ? "按角色匹配：只要角色名对得上就会列为候选（忽略标题相似度），所以请逐个确认。" : `<span class="group-tag">推荐</span> 表示该候选相似度已达到关联阈值；`}<span class="group-conflict">已有同名文件</span> 表示该作品的完整版目录里已存在同名文件；<span class="group-bound">已有完整版</span> 表示这篇已经绑过完整版文件，勾选会把它换掉，所以默认不勾；文件名前的灰色文字是它所在的子文件夹。</p>
      ${empty}<div class="match-list">${rows}</div>${unknownAuthorSection(unknownGroups, true)}`,
     `<button class="quiet-button" data-action="close-modal">稍后处理</button>
      <button class="primary-button" data-action="confirm-manual-group" ${selections.length ? "" : "disabled"}>确认分组</button>`

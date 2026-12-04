@@ -294,6 +294,13 @@ struct GroupCandidate {
     /// 按角色匹配时，这个作品标题与文件共有的角色名
     #[serde(default)]
     matched_characters: Vec<String>,
+    /// 这篇的完整版**已经绑好且文件还在**（v1.3.69）。
+    ///
+    /// 这类作品照样要出现在候选列表里（用户可能就是想换一份更好的），但**绝不自动搬、
+    /// 也不默认勾选**：v1.3.68 之前它被当成空位，同题不同扩展名的文件一进来就把原绑定
+    /// 静默顶掉了（`冲突` 只查同名新文件，`标题.epub` 与 `标题.txt` 名字不同 ⇒ 判为不冲突）。
+    #[serde(default)]
+    has_full_bound: bool,
 }
 
 /// 目标目录已有同名文件时的处理方式
@@ -15177,16 +15184,17 @@ fn auto_group_purchased_files(
         }
     }
 
-    // 4. 获取参与匹配的作品（id, title, author_id）
-    let all_works: Vec<(i64, String, i64)> = conn
-        .prepare("SELECT id, title, author_id FROM works")
+    // 4. 获取参与匹配的作品（id, title, author_id, purchased_path）
+    //    purchased_path 一起取出来：要不要自动搬 / 默认勾选，全看这篇是不是已经绑好了
+    let all_works: Vec<(i64, String, i64, String)> = conn
+        .prepare("SELECT id, title, author_id, purchased_path FROM works")
         .map_err(|e| e.to_string())?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|(_, _, work_author_id)| belongs_to_scope(*work_author_id))
+        .filter(|(_, _, work_author_id, _)| belongs_to_scope(*work_author_id))
         .collect();
 
     // 5. 为每个文件计算与所有作品的相似度
@@ -15209,7 +15217,7 @@ fn auto_group_purchased_files(
     };
     let work_characters: HashMap<i64, Vec<String>> = all_works
         .iter()
-        .map(|(id, title, _)| (*id, characters_in_text(title, &character_index)))
+        .map(|(id, title, _, _)| (*id, characters_in_text(title, &character_index)))
         .collect();
     let mut unknown_author_groups: Vec<UnknownAuthorGroup> = vec![];
 
@@ -15250,7 +15258,7 @@ fn auto_group_purchased_files(
         };
         let mut candidates = vec![];
 
-        for (work_id, work_title, work_author_id) in &all_works {
+        for (work_id, work_title, work_author_id, work_purchased) in &all_works {
             // 认出了作者就只在这位作者的作品里找；两种匹配方式都受这条约束
             if let Some(only) = detected_author_id {
                 if only != *work_author_id {
@@ -15292,6 +15300,9 @@ fn auto_group_purchased_files(
                 // 目标目录已有同名文件 → 标为冲突，由用户决定覆盖/跳过/另存
                 let conflict = direct_target_path(Path::new(purchased_dir), work_title, extension)
                     .exists();
+                // v1.3.69：这篇已经绑好且文件还在 ⇒ 只能当候选摆出来，绝不自动搬、不默认勾选。
+                // 判据复用 needs_a_purchased_file（"只有空位的作品才需要认领新文件"）。
+                let has_full_bound = !needs_a_purchased_file(work_purchased);
                 candidates.push(GroupCandidate {
                     author_id: *work_author_id,
                     author_name: author_name.clone(),
@@ -15300,9 +15311,14 @@ fn auto_group_purchased_files(
                     similarity,
                     // 按角色匹配时不自动移动，所以一律不算「推荐自动处理」
                     // 作者没认出来的文件一律不算「推荐」⇒ 永远不会被自动搬，只能用户手动勾（v1.2.41）
-                    recommended: mode == MatchMode::Title && similarity >= threshold && !author_unknown,
+                    // 已经绑好完整版的也不算「推荐」（v1.3.69）：自动搬会把原绑定顶掉
+                    recommended: mode == MatchMode::Title
+                        && similarity >= threshold
+                        && !author_unknown
+                        && !has_full_bound,
                     conflict,
                     matched_characters: hit_characters,
+                    has_full_bound,
                 });
             }
         }

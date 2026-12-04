@@ -104,6 +104,8 @@ body.is-bulk button { cursor: pointer; }
 .group-sim.is-strong { color: #1e7a43; }
 .group-tag { display: inline-block; padding: 1px 6px; color: #1e7a43; background: #e8f7ee; border: 1px solid #b2e3c6; border-radius: 4px; font-size: 12px; font-weight: 700; }
 .group-conflict { flex: none; display: inline-block; margin-left: 8px; padding: 1px 6px; color: #a8600f; background: #fdf3e3; border: 1px solid #f0d4a4; border-radius: 4px; font-size: 12px; font-weight: 700; }
+/* v1.3.69：这篇已经绑过完整版（勾选会替换，默认不勾）—— 用蓝色跟橙色的「同名文件」区分开 */
+.group-bound { flex: none; display: inline-block; margin-left: 8px; padding: 1px 6px; color: #1a5fa8; background: #eaf3fd; border: 1px solid #b6d4f2; border-radius: 4px; font-size: 12px; font-weight: 700; }
 .group-conflict-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 3px; padding: 7px 9px; background: #fdf7ec; border: 1px solid #f0dfc0; border-radius: 6px; }
 .group-conflict-note { flex: 1 1 auto; min-width: 0; color: #96631c; font-size: 12px; font-weight: 650; }
 .group-conflict-bar label { display: inline-flex; align-items: center; gap: 4px; color: #6b5330; font-size: 12px; cursor: pointer; }
