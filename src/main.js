@@ -13168,6 +13168,14 @@ async function bootstrap() {
     await loadSearchSites();
     // 同义词（v1.3.39）：启动读一次，工具栏按钮上的组数和开关状态先对上
     await refreshSynonyms();
+    // 筛选模板（v1.3.70）：筛选面板里的「已存模板」和模板页读的是同一份 state.filterViews。
+    // 以前只有进模板页才拉，首屏停在列表页时这份是空的 —— 必须先打开模板页再回来才出现。
+    // 启动时就预读；失败只记日志、不拦启动，进模板页时照旧会重新拉。
+    try {
+      await refreshFilterViews();
+    } catch (error) {
+      console.log("筛选模板预读跳过:", error);
+    }
     // 封面角色名匹配用的索引：一次拉全，别每张卡片单独去查
     await loadCharacterIndex();
     // 接着上次那页看；还原不了（或压根没记过）就照老样子落在作者库
